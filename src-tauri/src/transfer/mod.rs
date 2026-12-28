@@ -173,6 +173,8 @@ where
     let writer_task = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         use std::io::Write;
         let mut batch: Vec<Bytes> = Vec::with_capacity(WRITE_QUEUE_CHUNKS);
+        #[cfg(windows)]
+        let mut scratch: Vec<u8> = Vec::new();
         while let Some(first) = rx.blocking_recv() {
             batch.clear();
             batch.push(first);
@@ -182,6 +184,9 @@ where
                     Err(_) => break,
                 }
             }
+            #[cfg(windows)]
+            write_all_coalesced(&mut std_file, &batch, &mut scratch)?;
+            #[cfg(not(windows))]
             write_all_vectored(&mut std_file, &batch)?;
         }
         std_file.flush()?;
@@ -278,6 +283,7 @@ where
 
 /// Write a batch of `Bytes` chunks in a single vectored syscall (`writev`)
 /// without copying them into an intermediate buffer.
+#[cfg_attr(windows, allow(dead_code))]
 fn write_all_vectored(file: &mut std::fs::File, chunks: &[Bytes]) -> std::io::Result<()> {
     use std::io::{IoSlice, Write};
 
@@ -319,6 +325,46 @@ fn write_all_vectored(file: &mut std::fs::File, chunks: &[Bytes]) -> std::io::Re
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
+    }
+    Ok(())
+}
+
+/// Coalesce a multi-chunk batch into one contiguous write syscall.
+///
+/// Windows has no native `writev` for regular files, so `write_vectored`
+/// falls back to writing one slice per `WriteFile` call; combining queued
+/// chunks into a reusable bounded scratch buffer avoids tiny NTFS writes and
+/// cuts Windows Defender scan overhead.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn write_all_coalesced(
+    file: &mut std::fs::File,
+    chunks: &[Bytes],
+    scratch: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    if chunks.len() == 1 {
+        return file.write_all(&chunks[0]);
+    }
+
+    const WRITE_COALESCE_CAP: usize = 1024 * 1024;
+    if scratch.capacity() == 0 {
+        scratch.reserve_exact(WRITE_COALESCE_CAP);
+    }
+    scratch.clear();
+    for chunk in chunks {
+        if !scratch.is_empty() && scratch.len() + chunk.len() > WRITE_COALESCE_CAP {
+            file.write_all(scratch)?;
+            scratch.clear();
+        }
+        if chunk.len() >= WRITE_COALESCE_CAP {
+            file.write_all(chunk)?;
+        } else {
+            scratch.extend_from_slice(chunk);
+        }
+    }
+    if !scratch.is_empty() {
+        file.write_all(scratch)?;
     }
     Ok(())
 }
@@ -811,6 +857,32 @@ mod tests {
             expected.extend_from_slice(c);
         }
         assert_eq!(std::fs::read(&path).unwrap(), expected);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn write_all_coalesced_writes_multiple_batches_and_large_chunks_in_order() {
+        let dir = tmp_dir("coalesce");
+        let path = dir.join("out.bin");
+        let mut file = std::fs::File::create(&path).unwrap();
+        let mut scratch = Vec::new();
+
+        let chunks = vec![
+            Bytes::from_static(b"head-"),
+            Bytes::from(vec![b'x'; 700 * 1024]),
+            Bytes::from(vec![b'y'; 600 * 1024]),
+            Bytes::from(vec![b'z'; 1100 * 1024]),
+            Bytes::from_static(b"-tail"),
+        ];
+        write_all_coalesced(&mut file, &chunks, &mut scratch).unwrap();
+        drop(file);
+
+        let mut expected = Vec::new();
+        for c in &chunks {
+            expected.extend_from_slice(c);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        assert!(scratch.capacity() <= 1024 * 1024);
         std::fs::remove_dir_all(&dir).ok();
     }
 

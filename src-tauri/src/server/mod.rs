@@ -9,9 +9,9 @@ pub mod routes;
 pub mod tls;
 pub mod ws;
 
-use crate::config::STREAM_CHUNK;
 use crate::state::AppState;
 use crate::transfer::session::Control;
+use crate::transfer::{spawn_file_reader, METER_SYNC_BYTES, METER_SYNC_INTERVAL};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Request};
 use axum::http::{header, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
@@ -24,7 +24,6 @@ use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
 
 /// The built browser UI, compiled into the binary so a phone can load it with
 /// no extra files on disk.
@@ -32,6 +31,9 @@ static WEB_UI: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../dist");
 
 /// Ports tried in order before falling back to an ephemeral one.
 const PORT_ATTEMPTS: u16 = 12;
+/// Target TCP socket buffer size (2 MiB). Best-effort: the OS clamps this to
+/// its own ceiling if lower, which is fine.
+const SOCKET_BUF_SIZE: usize = 2 * 1024 * 1024;
 
 pub fn router(state: Arc<AppState>) -> Router {
     let api = Router::new()
@@ -187,21 +189,11 @@ pub async fn run(state: Arc<AppState>) {
         state.network_changed.notify_waiters();
 
         let app = router(state.clone());
-        let shutdown = {
-            let state = state.clone();
-            async move { state.restart_server.notified().await }
-        };
 
         if use_tls {
             serve_tls(state.clone(), listener, app).await;
         } else {
-            let service = app.into_make_service_with_connect_info::<SocketAddr>();
-            if let Err(err) = axum::serve(listener, service)
-                .with_graceful_shutdown(shutdown)
-                .await
-            {
-                eprintln!("[server] stopped: {err}");
-            }
+            serve_plain(state.clone(), listener, app).await;
         }
 
         state.server_ready.store(false, Ordering::SeqCst);
@@ -209,7 +201,46 @@ pub async fn run(state: Arc<AppState>) {
     }
 }
 
-async fn serve_tls(state: Arc<AppState>, listener: tokio::net::TcpListener, app: Router) {
+/// Raise HTTP/1.1 read buffers and HTTP/2 flow-control windows so Wi-Fi jitter
+/// does not stall large transfers against hyper's small defaults.
+fn configure_http<A>(server: &mut axum_server::Server<A>) {
+    server
+        .http_builder()
+        .http1()
+        .max_buf_size(1024 * 1024)
+        .writev(true)
+        .http2()
+        .initial_stream_window_size(4 * 1024 * 1024)
+        .initial_connection_window_size(8 * 1024 * 1024)
+        .adaptive_window(true)
+        .max_frame_size(64 * 1024)
+        .max_send_buf_size(1024 * 1024);
+}
+
+async fn serve_plain(state: Arc<AppState>, listener: std::net::TcpListener, app: Router) {
+    let handle = axum_server::Handle::new();
+    let shutdown_handle = handle.clone();
+    let shutdown_state = state.clone();
+    let shutdown_task = tokio::spawn(async move {
+        shutdown_state.restart_server.notified().await;
+        shutdown_handle.graceful_shutdown(Some(Duration::from_secs(2)));
+    });
+
+    let mut server = axum_server::from_tcp(listener)
+        .acceptor(axum_server::accept::NoDelayAcceptor::new())
+        .handle(handle);
+    configure_http(&mut server);
+
+    if let Err(err) = server
+        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+        .await
+    {
+        eprintln!("[server] stopped: {err}");
+    }
+    shutdown_task.abort();
+}
+
+async fn serve_tls(state: Arc<AppState>, listener: std::net::TcpListener, app: Router) {
     let material = match tls::ensure_certificate(&state.data_dir) {
         Ok(m) => m,
         Err(err) => {
@@ -218,11 +249,7 @@ async fn serve_tls(state: Arc<AppState>, listener: tokio::net::TcpListener, app:
                 "tls-failed",
                 format!("Could not create a TLS certificate ({err}); serving without TLS."),
             ));
-            let service = app.into_make_service_with_connect_info::<SocketAddr>();
-            let shutdown = async move { state.restart_server.notified().await };
-            let _ = axum::serve(listener, service)
-                .with_graceful_shutdown(shutdown)
-                .await;
+            serve_plain(state, listener, app).await;
             return;
         }
     };
@@ -240,43 +267,63 @@ async fn serve_tls(state: Arc<AppState>, listener: tokio::net::TcpListener, app:
         }
     };
 
-    let addr = match listener.local_addr() {
-        Ok(a) => a,
-        Err(_) => return,
-    };
-    // `axum_server` owns its own listener, so release ours first.
-    drop(listener);
-
     let handle = axum_server::Handle::new();
     let shutdown_handle = handle.clone();
     let shutdown_state = state.clone();
-    tokio::spawn(async move {
+    let shutdown_task = tokio::spawn(async move {
         shutdown_state.restart_server.notified().await;
         shutdown_handle.graceful_shutdown(Some(Duration::from_secs(2)));
     });
 
-    if let Err(err) = axum_server::bind_rustls(addr, config)
-        .handle(handle)
+    let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(config)
+        .acceptor(axum_server::accept::NoDelayAcceptor::new());
+    let mut server = axum_server::from_tcp(listener)
+        .acceptor(acceptor)
+        .handle(handle);
+    configure_http(&mut server);
+
+    if let Err(err) = server
         .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await
     {
         eprintln!("[server] TLS server stopped: {err}");
     }
+    shutdown_task.abort();
+}
+
+fn bind_socket(port: u16) -> std::io::Result<std::net::TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+    // Match `std::net::TcpListener::bind`: `SO_REUSEADDR` on Unix lets us
+    // rebind a port in TIME_WAIT after a restart, while on Windows omitting it
+    // avoids silently sharing a port that is already in use.
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    let _ = socket.set_tcp_nodelay(true);
+    let _ = socket.set_recv_buffer_size(SOCKET_BUF_SIZE);
+    let _ = socket.set_send_buffer_size(SOCKET_BUF_SIZE);
+    socket.set_nonblocking(true)?;
+    let addr: SocketAddr = ([0, 0, 0, 0], port).into();
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    Ok(socket.into())
 }
 
 /// Try the configured port, then a small range after it, then any free port.
-async fn bind(preferred: u16) -> Option<tokio::net::TcpListener> {
+async fn bind(preferred: u16) -> Option<std::net::TcpListener> {
     for offset in 0..PORT_ATTEMPTS {
         let port = preferred.saturating_add(offset);
-        if let Ok(listener) = tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
+        if let Ok(listener) = bind_socket(port) {
             return Some(listener);
         }
     }
-    tokio::net::TcpListener::bind(("0.0.0.0", 0)).await.ok()
+    bind_socket(0).ok()
 }
 
 /// Stream a file out to a downloading peer, updating session progress as it
-/// goes. Like the upload path, memory use is one chunk regardless of size.
+/// goes. Like the upload path, memory stays bounded to a few chunks regardless
+/// of file size while disk reads overlap with TCP writes.
 #[allow(clippy::too_many_arguments)]
 pub fn download_stream(
     file: tokio::fs::File,
@@ -288,17 +335,33 @@ pub fn download_stream(
     start_offset: u64,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
     struct Source {
-        file: tokio::fs::File,
+        rx: tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>,
         remaining: u64,
         state: Arc<AppState>,
         session_id: String,
         index: usize,
         control: Arc<Control>,
         sent: u64,
+        pending_bytes: u64,
+        first_chunk: bool,
+        last_sync: Instant,
         last_publish: Instant,
-        buf: Vec<u8>,
         /// Guards the completion bookkeeping, which must run exactly once.
         settled: bool,
+    }
+
+    async fn flush_meter(src: &mut Source) {
+        if src.pending_bytes == 0 {
+            return;
+        }
+        let delta = std::mem::take(&mut src.pending_bytes);
+        src.last_sync = Instant::now();
+        let mut sessions = src.state.sessions.write().await;
+        if let Some(s) = sessions.get_mut(&src.session_id) {
+            s.meter.record(delta);
+            s.file_index = src.index;
+            s.file_bytes_done = src.sent;
+        }
     }
 
     /// Fold the finished file into the session and conclude if it was the last.
@@ -307,10 +370,14 @@ pub fn download_stream(
             return;
         }
         src.settled = true;
+        let delta = std::mem::take(&mut src.pending_bytes);
         let all_done = {
             let mut sessions = src.state.sessions.write().await;
             match sessions.get_mut(&src.session_id) {
                 Some(s) => {
+                    if delta > 0 {
+                        s.meter.record(delta);
+                    }
                     s.complete_current_file(None);
                     s.files_done >= s.files.len()
                 }
@@ -330,16 +397,19 @@ pub fn download_stream(
         }
     }
 
+    let rx = spawn_file_reader(file, remaining, control.clone());
     let source = Source {
-        file,
+        rx,
         remaining,
         state,
         session_id,
         index,
         control,
         sent: start_offset,
+        pending_bytes: 0,
+        first_chunk: true,
+        last_sync: Instant::now(),
         last_publish: Instant::now(),
-        buf: vec![0u8; STREAM_CHUNK],
         settled: false,
     };
 
@@ -350,43 +420,50 @@ pub fn download_stream(
             return None;
         }
         if !src.control.wait_if_paused().await {
+            flush_meter(&mut src).await;
             return Some((Err(std::io::Error::other("transfer cancelled")), None));
         }
 
-        let want = src.remaining.min(STREAM_CHUNK as u64) as usize;
-        match src.file.read(&mut src.buf[..want]).await {
-            Ok(0) => {
+        match src.rx.recv().await {
+            None => {
                 // The file ended earlier than its declared size; still settle
                 // so the session does not hang in `Transferring` forever.
                 settle(&mut src).await;
                 None
             }
-            Ok(n) => {
-                src.remaining -= n as u64;
-                src.sent += n as u64;
-                {
-                    let mut sessions = src.state.sessions.write().await;
-                    if let Some(s) = sessions.get_mut(&src.session_id) {
-                        s.meter.record(n as u64);
-                        s.file_index = src.index;
-                        s.file_bytes_done = src.sent;
-                    }
-                }
-                let chunk = Bytes::copy_from_slice(&src.buf[..n]);
+            Some(Ok(chunk)) => {
+                let n = chunk.len() as u64;
+                src.remaining = src.remaining.saturating_sub(n);
+                src.sent += n;
+                src.pending_bytes += n;
 
                 // Settle on the *last* chunk rather than waiting for another
                 // poll: once Content-Length bytes have been handed over, hyper
                 // stops polling the body and that poll would never arrive.
                 if src.remaining == 0 {
                     settle(&mut src).await;
-                } else if src.last_publish.elapsed() >= Duration::from_millis(200) {
-                    src.last_publish = Instant::now();
-                    src.state.publish_session(&src.session_id).await;
+                } else {
+                    let due_publish = src.last_publish.elapsed() >= Duration::from_millis(200);
+                    if src.first_chunk
+                        || due_publish
+                        || src.pending_bytes >= METER_SYNC_BYTES
+                        || src.last_sync.elapsed() >= METER_SYNC_INTERVAL
+                    {
+                        src.first_chunk = false;
+                        flush_meter(&mut src).await;
+                        if due_publish {
+                            src.last_publish = Instant::now();
+                            src.state.publish_session(&src.session_id).await;
+                        }
+                    }
                 }
 
                 Some((Ok(chunk), Some(src)))
             }
-            Err(err) => Some((Err(err), None)),
+            Some(Err(err)) => {
+                flush_meter(&mut src).await;
+                Some((Err(err), None))
+            }
         }
     })
 }

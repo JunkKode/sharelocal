@@ -22,6 +22,14 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 /// How often progress is pushed to the UI while bytes are flowing. Fast enough
 /// to look live, slow enough that a 20 GB transfer does not spam the bus.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+/// How often the hot transfer loop flushes byte deltas into the shared session
+/// store. Batching cuts `sessions.write()` lock acquisitions by ~100×.
+pub(crate) const METER_SYNC_INTERVAL: Duration = Duration::from_millis(50);
+pub(crate) const METER_SYNC_BYTES: u64 = 1024 * 1024;
+/// Bounded in-flight chunk queues so network and disk I/O overlap without ever
+/// letting memory grow with file size (at most a few megabytes in flight).
+const WRITE_QUEUE_CHUNKS: usize = 16;
+pub const READ_AHEAD_CHUNKS: usize = 8;
 
 pub fn io_error(err: &std::io::Error, what: &str) -> TransferError {
     use std::io::ErrorKind::*;
@@ -153,18 +161,42 @@ where
         .await
         .map_err(|e| io_error(&e, "seeking the incoming file"))?;
 
-    // Deliberately no `BufWriter`. When the sending side disappears, hyper
-    // drops this handler mid-await and any buffered bytes would vanish with
-    // it — taking the resume point with them. Writing each chunk straight
-    // through means whatever arrived is already on disk.
-    let mut writer = file;
+    // Decouple TCP draining from disk writes with a bounded channel feeding a
+    // single blocking writer thread. When chunks arrive in bursts, the writer
+    // coalesces everything already queued into one vectored `writev` syscall
+    // (no copy, no per-chunk thread-pool hop), yet flushes immediately whenever
+    // the network pauses so partial bytes are on disk right away for resume.
+    // Even if hyper drops this handler on disconnect, dropping `tx` lets the
+    // writer drain every already-received chunk before closing the file.
+    let mut std_file = file.into_std().await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(WRITE_QUEUE_CHUNKS);
+    let writer_task = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::io::Write;
+        let mut batch: Vec<Bytes> = Vec::with_capacity(WRITE_QUEUE_CHUNKS);
+        while let Some(first) = rx.blocking_recv() {
+            batch.clear();
+            batch.push(first);
+            while batch.len() < WRITE_QUEUE_CHUNKS {
+                match rx.try_recv() {
+                    Ok(chunk) => batch.push(chunk),
+                    Err(_) => break,
+                }
+            }
+            write_all_vectored(&mut std_file, &batch)?;
+        }
+        std_file.flush()?;
+        Ok(())
+    });
+
     let mut written = offset;
+    let mut pending_bytes = 0u64;
+    let mut first_chunk = true;
+    let mut last_sync = Instant::now();
     let mut last_publish = Instant::now();
 
     set_progress(state, session_id, index, written).await;
 
-    // Every exit from this loop must flush, otherwise the bytes still sitting
-    // in the buffer are lost and the transfer cannot be resumed from them.
+    let mut write_failed = false;
     let outcome: Result<(), TransferError> = loop {
         let Some(chunk) = stream.next().await else {
             break Ok(());
@@ -179,30 +211,56 @@ where
         if chunk.is_empty() {
             continue;
         }
+        let len = chunk.len() as u64;
         // Refuse to write past the declared size — a peer must not be able to
         // fill the disk by sending more than it announced.
-        if written.saturating_add(chunk.len() as u64) > expected_size {
+        if written.saturating_add(len) > expected_size {
             break Err(TransferError::Other(
                 "sender exceeded the announced file size".into(),
             ));
         }
 
-        if let Err(err) = writer.write_all(&chunk).await {
-            break Err(io_error(&err, "writing the incoming file"));
+        if tx.send(chunk).await.is_err() {
+            write_failed = true;
+            break Ok(());
         }
-        written += chunk.len() as u64;
+        written += len;
+        pending_bytes += len;
 
-        record_bytes(state, session_id, chunk.len() as u64, written).await;
-        if last_publish.elapsed() >= PROGRESS_INTERVAL {
-            last_publish = Instant::now();
-            state.publish_session(session_id).await;
+        let due_publish = last_publish.elapsed() >= PROGRESS_INTERVAL;
+        if first_chunk
+            || due_publish
+            || pending_bytes >= METER_SYNC_BYTES
+            || last_sync.elapsed() >= METER_SYNC_INTERVAL
+        {
+            first_chunk = false;
+            let delta = std::mem::take(&mut pending_bytes);
+            last_sync = Instant::now();
+            record_bytes(state, session_id, delta, written).await;
+            if due_publish {
+                last_publish = Instant::now();
+                state.publish_session(session_id).await;
+            }
         }
     };
 
-    let flushed = writer.flush().await;
-    drop(writer);
+    // Signal EOF to the writer and wait until every queued byte is on disk.
+    drop(tx);
+    let writer_result = writer_task
+        .await
+        .map_err(|e| TransferError::Other(format!("writing the incoming file: {e}")))?;
+
+    if pending_bytes > 0 {
+        record_bytes(state, session_id, pending_bytes, written).await;
+    }
+
     outcome?;
-    flushed.map_err(|e| io_error(&e, "flushing the incoming file"))?;
+    writer_result.map_err(|e| io_error(&e, "writing the incoming file"))?;
+    if write_failed {
+        return Err(TransferError::Other(
+            "writing the incoming file: writer stopped unexpectedly".into(),
+        ));
+    }
 
     if written < expected_size {
         // A short body means the connection dropped; keep the part file so the
@@ -216,6 +274,106 @@ where
 
     let final_path = finalize(&part, &planned, conflict).await?;
     Ok(final_path)
+}
+
+/// Write a batch of `Bytes` chunks in a single vectored syscall (`writev`)
+/// without copying them into an intermediate buffer.
+fn write_all_vectored(file: &mut std::fs::File, chunks: &[Bytes]) -> std::io::Result<()> {
+    use std::io::{IoSlice, Write};
+
+    if chunks.len() == 1 {
+        return file.write_all(&chunks[0]);
+    }
+
+    let mut idx = 0;
+    let mut offset = 0;
+    let mut slices: Vec<IoSlice<'_>> = Vec::with_capacity(chunks.len());
+
+    while idx < chunks.len() {
+        slices.clear();
+        slices.push(IoSlice::new(&chunks[idx][offset..]));
+        for chunk in &chunks[idx + 1..] {
+            slices.push(IoSlice::new(chunk));
+        }
+
+        match file.write_vectored(&slices) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(mut n) => {
+                while n > 0 && idx < chunks.len() {
+                    let avail = chunks[idx].len() - offset;
+                    if n >= avail {
+                        n -= avail;
+                        idx += 1;
+                        offset = 0;
+                    } else {
+                        offset += n;
+                        n = 0;
+                    }
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Read up to `remaining` bytes from `file` in bounded `STREAM_CHUNK` pieces
+/// on a single blocking thread, overlapping disk reads with network writes and
+/// avoiding extra buffer copies (`Vec<u8>` → `Bytes` is zero-copy).
+pub(crate) fn spawn_file_reader(
+    file: tokio::fs::File,
+    remaining: u64,
+    control: Arc<session::Control>,
+) -> tokio::sync::mpsc::Receiver<std::io::Result<Bytes>> {
+    use std::io::Read;
+
+    let (tx, rx) = tokio::sync::mpsc::channel(READ_AHEAD_CHUNKS);
+    if remaining == 0 {
+        return rx;
+    }
+
+    tokio::spawn(async move {
+        let mut std_file = file.into_std().await;
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut left = remaining;
+            while left > 0 {
+                if control.is_cancelled() {
+                    return;
+                }
+                let want = left.min(crate::config::STREAM_CHUNK as u64) as usize;
+                let mut buf = vec![0u8; want];
+                let mut filled = 0;
+                while filled < want {
+                    match std_file.read(&mut buf[filled..]) {
+                        Ok(0) => break,
+                        Ok(n) => filled += n,
+                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err) => {
+                            let _ = tx.blocking_send(Err(err));
+                            return;
+                        }
+                    }
+                }
+                if filled == 0 {
+                    return;
+                }
+                buf.truncate(filled);
+                left -= filled as u64;
+                if tx.blocking_send(Ok(Bytes::from(buf))).is_err() {
+                    return;
+                }
+            }
+        })
+        .await;
+    });
+
+    rx
 }
 
 /// Move a completed `.part` into place, applying the conflict policy.
@@ -632,6 +790,28 @@ mod tests {
         if let Some(free) = available_space(&std::env::temp_dir()) {
             assert!(free > 0, "a writable temp dir should report free space");
         }
+    }
+
+    #[test]
+    fn write_all_vectored_writes_multiple_chunks_in_order() {
+        let dir = tmp_dir("writev");
+        let path = dir.join("out.bin");
+        let mut file = std::fs::File::create(&path).unwrap();
+
+        let chunks = vec![
+            Bytes::from_static(b"hello "),
+            Bytes::from(vec![b'a'; 64 * 1024]),
+            Bytes::from_static(b" world"),
+        ];
+        write_all_vectored(&mut file, &chunks).unwrap();
+        drop(file);
+
+        let mut expected = Vec::new();
+        for c in &chunks {
+            expected.extend_from_slice(c);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

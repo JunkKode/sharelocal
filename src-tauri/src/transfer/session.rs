@@ -59,6 +59,10 @@ impl Default for SpeedMeter {
     }
 }
 
+/// Coalesce samples that arrive within this interval into one bucket so a
+/// high-throughput stream never balloons the sliding-window deque.
+const METER_BUCKET: Duration = Duration::from_millis(50);
+
 impl SpeedMeter {
     pub fn new(window: Duration) -> Self {
         Self {
@@ -75,9 +79,28 @@ impl SpeedMeter {
 
     pub fn record_at(&mut self, bytes: u64, at: Instant) {
         self.total = self.total.saturating_add(bytes);
-        self.samples.push_back((at, bytes));
+        // Keep the first sample as the window anchor; fold bursts within
+        // `METER_BUCKET` into the newest sample so the deque stays tiny (~60
+        // entries for a 3 s window) even at gigabit rates.
+        let coalesced = if self.samples.len() >= 2 {
+            if let Some((last_t, last_b)) = self.samples.back_mut() {
+                if at.saturating_duration_since(*last_t) < METER_BUCKET {
+                    *last_b = last_b.saturating_add(bytes);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !coalesced {
+            self.samples.push_back((at, bytes));
+        }
         while let Some((t, _)) = self.samples.front() {
-            if at.duration_since(*t) > self.window {
+            if at.saturating_duration_since(*t) > self.window {
                 self.samples.pop_front();
             } else {
                 break;
@@ -94,7 +117,7 @@ impl SpeedMeter {
         let Some((oldest, _)) = self.samples.front() else {
             return 0.0;
         };
-        let span = now.duration_since(*oldest).as_secs_f64();
+        let span = now.saturating_duration_since(*oldest).as_secs_f64();
         if span <= 0.001 {
             return 0.0;
         }
@@ -617,6 +640,27 @@ mod tests {
             "speed was {speed}"
         );
         assert_eq!(m.total(), 4_000_000);
+    }
+
+    #[test]
+    fn speed_meter_coalesces_high_frequency_bursts() {
+        let mut m = SpeedMeter::new(Duration::from_secs(3));
+        let t0 = Instant::now();
+        // 5,000 small 8 KiB chunks over 2 seconds (~20 MB/s).
+        for i in 0..5_000u64 {
+            m.record_at(8_192, t0 + Duration::from_micros(i * 400));
+        }
+        assert!(
+            m.samples.len() <= 100,
+            "deque should stay bounded by bucket count, got {}",
+            m.samples.len()
+        );
+        let speed = m.speed_bps_at(t0 + Duration::from_secs(2));
+        let expected = (5_000.0 * 8_192.0) / 2.0;
+        assert!(
+            (speed - expected).abs() < expected * 0.1,
+            "expected ~{expected} B/s, got {speed}"
+        );
     }
 
     #[test]

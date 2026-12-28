@@ -5,19 +5,19 @@
 //! from the exact byte the receiver already has, so a 20 GB file survives a
 //! Wi-Fi hiccup without starting over.
 
-use crate::config::STREAM_CHUNK;
 use crate::events::{AppEvent, NoticeLevel};
 use crate::model::{Direction, Peer, Role, SessionStatus, TransferError};
 use crate::server::protocol::ControlMsg;
 use crate::state::AppState;
 use crate::transfer::session::{Control, Session};
+use crate::transfer::{spawn_file_reader, METER_SYNC_BYTES, METER_SYNC_INTERVAL};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::AsyncSeekExt;
 use tokio::sync::Mutex;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_tungstenite::tungstenite::Message;
 
 /// How many times one file is retried (with resume) before giving up.
@@ -588,12 +588,18 @@ async fn send_one_file(
             tokio::time::sleep(RETRY_BACKOFF * attempt as u32).await;
         }
 
-        // Ask how much the receiver already has, so a retry resumes.
-        let offset = match query_offset(state, base, remote_id, token, index).await {
-            Ok(offset) => offset.min(size),
-            Err(err) => {
-                last_err = Some(err);
-                continue;
+        // A brand-new transfer starts at 0; only ask the receiver how much it
+        // holds when retrying after an interruption. Skipping the extra GET
+        // saves a full round trip per file on multi-file transfers.
+        let offset = if attempt == 0 {
+            0
+        } else {
+            match query_offset(state, base, remote_id, token, index).await {
+                Ok(offset) => offset.min(size),
+                Err(err) => {
+                    last_err = Some(err);
+                    continue;
+                }
             }
         };
         if offset >= size && size > 0 {
@@ -732,8 +738,9 @@ async fn query_offset(
     Ok(body.received)
 }
 
-/// The heart of the performance requirement: a `Stream` that reads the file one
-/// bounded chunk at a time. Memory use is `STREAM_CHUNK`, whatever the file size.
+/// The heart of the performance requirement: a pipelined `Stream` that reads
+/// the file in bounded `STREAM_CHUNK` pieces ahead of the network writer.
+/// Memory stays bounded to a few chunks, whatever the file size.
 fn streaming_body(
     file: tokio::fs::File,
     remaining: u64,
@@ -743,59 +750,88 @@ fn streaming_body(
     start_offset: u64,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
     struct Source {
-        file: tokio::fs::File,
+        rx: tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>,
         remaining: u64,
         state: Arc<AppState>,
         session_id: String,
         control: Arc<Control>,
         sent_for_file: u64,
+        pending_bytes: u64,
+        first_chunk: bool,
+        last_sync: Instant,
         last_publish: Instant,
-        buf: Vec<u8>,
     }
 
+    async fn flush_meter(src: &mut Source) {
+        if src.pending_bytes == 0 {
+            return;
+        }
+        let delta = std::mem::take(&mut src.pending_bytes);
+        src.last_sync = Instant::now();
+        let mut sessions = src.state.sessions.write().await;
+        if let Some(s) = sessions.get_mut(&src.session_id) {
+            s.meter.record(delta);
+            s.file_bytes_done = src.sent_for_file;
+        }
+    }
+
+    let rx = spawn_file_reader(file, remaining, control.clone());
     let source = Source {
-        file,
+        rx,
         remaining,
         state,
         session_id,
         control,
         sent_for_file: start_offset,
+        pending_bytes: 0,
+        first_chunk: true,
+        last_sync: Instant::now(),
         last_publish: Instant::now(),
-        buf: vec![0u8; STREAM_CHUNK],
     };
 
     futures_util::stream::unfold(Some(source), |maybe| async move {
         let mut src = maybe?;
         if src.remaining == 0 {
+            flush_meter(&mut src).await;
             return None;
         }
         if !src.control.wait_if_paused().await {
+            flush_meter(&mut src).await;
             return Some((Err(std::io::Error::other("transfer cancelled")), None));
         }
 
-        let want = src.remaining.min(STREAM_CHUNK as u64) as usize;
-        match src.file.read(&mut src.buf[..want]).await {
-            Ok(0) => None,
-            Ok(n) => {
-                src.remaining -= n as u64;
-                src.sent_for_file += n as u64;
+        match src.rx.recv().await {
+            None => {
+                flush_meter(&mut src).await;
+                None
+            }
+            Some(Ok(chunk)) => {
+                let n = chunk.len() as u64;
+                src.remaining = src.remaining.saturating_sub(n);
+                src.sent_for_file += n;
+                src.pending_bytes += n;
 
+                let due_publish = src.last_publish.elapsed() >= PROGRESS_INTERVAL;
+                if src.first_chunk
+                    || src.remaining == 0
+                    || due_publish
+                    || src.pending_bytes >= METER_SYNC_BYTES
+                    || src.last_sync.elapsed() >= METER_SYNC_INTERVAL
                 {
-                    let mut sessions = src.state.sessions.write().await;
-                    if let Some(s) = sessions.get_mut(&src.session_id) {
-                        s.meter.record(n as u64);
-                        s.file_bytes_done = src.sent_for_file;
+                    src.first_chunk = false;
+                    flush_meter(&mut src).await;
+                    if due_publish {
+                        src.last_publish = Instant::now();
+                        src.state.publish_session(&src.session_id).await;
                     }
                 }
-                if src.last_publish.elapsed() >= PROGRESS_INTERVAL {
-                    src.last_publish = Instant::now();
-                    src.state.publish_session(&src.session_id).await;
-                }
 
-                let chunk = Bytes::copy_from_slice(&src.buf[..n]);
                 Some((Ok(chunk), Some(src)))
             }
-            Err(err) => Some((Err(err), None)),
+            Some(Err(err)) => {
+                flush_meter(&mut src).await;
+                Some((Err(err), None))
+            }
         }
     })
 }
@@ -803,6 +839,7 @@ fn streaming_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::STREAM_CHUNK;
 
     #[test]
     fn the_heartbeat_keeps_the_control_channel_open() {

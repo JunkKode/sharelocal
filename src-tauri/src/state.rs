@@ -374,6 +374,14 @@ fn build_http_client() -> reqwest::Client {
         .connect_timeout(Duration::from_secs(6))
         .pool_idle_timeout(Duration::from_secs(30))
         .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(30))
+        // When TLS is enabled, reqwest negotiates HTTP/2 over ALPN. Hyper's
+        // 64 KiB default flow-control window caps throughput on jittery Wi-Fi
+        // links, so open it up and let adaptive sizing track the actual BDP.
+        .http2_adaptive_window(true)
+        .http2_initial_stream_window_size(4 * 1024 * 1024)
+        .http2_initial_connection_window_size(8 * 1024 * 1024)
+        .http2_max_frame_size(64 * 1024)
         .danger_accept_invalid_certs(true)
         .build()
         .unwrap_or_default()
